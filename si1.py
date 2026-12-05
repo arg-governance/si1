@@ -7,7 +7,7 @@ import sys
 import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Awaitable, Callable, Optional, Protocol
 
 import aiohttp
 
@@ -73,7 +73,35 @@ class DuelLogSink(Protocol):
     ) -> None: ...
 
 
-class DualLogger:
+class _SqliteMirrorPolicy:
+    """Disable a failed SQLite mirror without hiding primary JSONL failures."""
+
+    def __init__(self, mirror_name: str) -> None:
+        self._mirror_name = mirror_name
+        self._mirror_disabled = False
+
+    async def _write_mirror(
+        self,
+        operation: Callable[..., Awaitable[None]],
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        if self._mirror_disabled:
+            return
+        try:
+            await operation(*args, **kwargs)
+        except Exception as exc:
+            self._mirror_disabled = True
+            print(
+                f"[logging] WARNING: SQLite {self._mirror_name} mirror failed "
+                f"({type(exc).__name__}: {exc}) and is disabled until restart. "
+                "JSONL remains the source of truth; repair the SQLite store "
+                "before restarting.",
+                file=sys.stderr,
+            )
+
+
+class DualLogger(_SqliteMirrorPolicy):
     """Write to both the original JSONL logger and the SQL-backed logger."""
 
     def __init__(
@@ -81,21 +109,24 @@ class DualLogger:
         primary: ExecutionLogSink,
         secondary: Optional[ExecutionLogSink] = None,
     ) -> None:
+        super().__init__("execution")
         self.primary = primary
         self.secondary = secondary
 
     async def log(self, event: str, **detail: object) -> None:
         await self.primary.log(event, **detail)
         if self.secondary is not None:
-            await self.secondary.log(event, **detail)
+            await self._write_mirror(self.secondary.log, event, **detail)
 
     async def log_failure(self, event: str, error: BaseException, **detail: object) -> None:
         await self.primary.log_failure(event, error, **detail)
         if self.secondary is not None:
-            await self.secondary.log_failure(event, error, **detail)
+            await self._write_mirror(
+                self.secondary.log_failure, event, error, **detail
+            )
 
 
-class DualDuelLog:
+class DualDuelLog(_SqliteMirrorPolicy):
     """Write to both the original JSONL duel log and the SQL-backed duel log."""
 
     def __init__(
@@ -103,6 +134,7 @@ class DualDuelLog:
         primary: DuelLogSink,
         secondary: Optional[DuelLogSink] = None,
     ) -> None:
+        super().__init__("duel")
         self.primary = primary
         self.secondary = secondary
 
@@ -117,7 +149,9 @@ class DualDuelLog:
     ) -> None:
         await self.primary.record(turn, round, kind, actor, text, **meta)
         if self.secondary is not None:
-            await self.secondary.record(turn, round, kind, actor, text, **meta)
+            await self._write_mirror(
+                self.secondary.record, turn, round, kind, actor, text, **meta
+            )
 
 
 class SI1Runtime:
@@ -158,7 +192,7 @@ class SI1Runtime:
         self.facts = facts
         self.archive = archive
 
-        self._history: list[dict[str, str]] = []
+        self._history: list[dict[str, Any]] = []
         self._max_history_turns = 10  # Keep last 10 user/assistant pairs (20 entries)
         self._stop = asyncio.Event()
 
@@ -185,15 +219,27 @@ class SI1Runtime:
     def request_stop(self) -> None:
         self._stop.set()
 
-    def _append_history_turn(self, user_input: str, assistant_output: str) -> None:
+    def _append_history_turn(
+        self,
+        user_input: str,
+        assistant_output: str,
+        turn: int | None = None,
+    ) -> None:
         """Append one user/assistant turn while retaining only the newest turns.
 
         The runtime only needs a bounded recent window for memorization and
         archive summarization, so we keep the last ``_max_history_turns`` pairs
         rather than letting the in-memory transcript grow without bound.
         """
-        self._history.append({"role": "user", "content": user_input})
-        self._history.append({"role": "assistant", "content": assistant_output})
+        user_entry: dict[str, Any] = {"role": "user", "content": user_input}
+        assistant_entry: dict[str, Any] = {
+            "role": "assistant",
+            "content": assistant_output,
+        }
+        if turn is not None:
+            user_entry["turn"] = turn
+            assistant_entry["turn"] = turn
+        self._history.extend((user_entry, assistant_entry))
 
         max_entries = self._max_history_turns * 2
         if len(self._history) > max_entries:
@@ -250,10 +296,56 @@ class SI1Runtime:
             target, prompt_body = tagged
             system_prompt = self.prompt_engine.system_prompt if target == "lucifer" else self.obi.system_prompt
             if target == "lucifer":
-                result = await self.lucifer.run_messages([
+                direct_messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt_body},
-                ])
+                ]
+                live_thought_open = False
+
+                async def _stream_direct_thought(token: str) -> None:
+                    nonlocal live_thought_open
+                    if not token:
+                        return
+                    if hasattr(self.speaker, "open_thought"):
+                        if not live_thought_open:
+                            await self.speaker.open_thought()
+                            live_thought_open = True
+                        await self.speaker.write_thought(token)
+
+                async def _close_direct_thought() -> None:
+                    nonlocal live_thought_open
+                    if live_thought_open and hasattr(self.speaker, "close_thought"):
+                        await self.speaker.close_thought()
+                        live_thought_open = False
+
+                direct_router = runtime_components.ThoughtRouter(
+                    on_thought=_stream_direct_thought,
+                    on_normal=lambda _token: None,
+                )
+
+                async def _route_direct_live_token(channel: str, token: str) -> None:
+                    if channel == "reasoning":
+                        await _stream_direct_thought(token)
+                    elif channel == "content":
+                        await direct_router.feed(token)
+
+                stream = await self.lucifer.astream_messages(
+                    direct_messages,
+                    on_live_token=_route_direct_live_token,
+                )
+                direct_tokens: list[str] = []
+                async for token in stream:
+                    if token:
+                        direct_tokens.append(token)
+                await direct_router.flush()
+                await _close_direct_thought()
+                result = stream.finalize()
+                visible_direct_output = (
+                    direct_router.normal_text
+                    or "".join(direct_tokens).strip()
+                    or "(no visible Lucifer output captured)"
+                )
+                result.text = visible_direct_output
             else:
                 result = await self.obi.generate.run_messages([
                     {"role": "system", "content": system_prompt},
@@ -264,7 +356,7 @@ class SI1Runtime:
             output = self._strip_reserved_duel_markers(output)
             await self.speaker.run(output)
 
-            self._append_history_turn(user_input, output)
+            self._append_history_turn(user_input, output, turn=self.runtime.turn)
             self.runtime.turn += 1
             self.runtime.last_active_at = self._now_iso()
             self.runtime.last_input = user_input
@@ -294,7 +386,8 @@ class SI1Runtime:
             user_input=user_input,
             context_block=context_block,
         )
-        if proposed is None:
+        gate_rejected = proposed is None
+        if gate_rejected:
             # Hard rejection — Obi's gate REJECT on the single round.
             # The Architect can issue an override acknowledgment with a
             # leading `[OVERRIDE]: <reason>` token. The runtime treats
@@ -308,7 +401,12 @@ class SI1Runtime:
                     "audit-recorded but does not change the outcome or "
                     "override Obi's verdict.]"
                 )
-                await self.logger.log("duel_overridden", turn=self.runtime.turn)
+                await self.logger.log(
+                    "duel_override_acknowledged",
+                    turn=self.runtime.turn,
+                    gate_outcome="REJECT",
+                    bypassed=False,
+                )
             else:
                 outcome = (
                     "INCOMPLETE"
@@ -329,28 +427,30 @@ class SI1Runtime:
             await self.speaker.run(proposed)
 
         # 5. History (bounded to prevent unlimited growth)
-        self._append_history_turn(user_input, proposed)
+        self._append_history_turn(user_input, proposed, turn=self.runtime.turn)
 
-        # 6. Memorize (look at the most recent window)
-        mem_result = await self.memorizer.update(self.facts, self._history[-6:])
-        if mem_result.added:
-            self.facts.extend(mem_result.added)
-            await self.logger.log("facts_added", count=len(mem_result.added))
+        # A rejected turn is retained in history for audit continuity, but
+        # must not promote unaccepted material into facts or archive memory.
+        if not gate_rejected:
+            mem_result = await self.memorizer.update(self.facts, self._history[-6:])
+            if mem_result.added:
+                self.facts.extend(mem_result.added)
+                await self.logger.log("facts_added", count=len(mem_result.added))
 
-        # 7. Append an archive entry summarizing this turn (best-effort).
-        try:
-            summary = await self.archiver.summarize(
-                session_id=str(self.runtime.turn),
-                turns=self._history[-2:],
-            )
-            new_entry = M.ArchiveEntry(
-                time=self._now_iso(),
-                summary=summary,
-            )
-            self.archive = await self.archiver.append(new_entry, self.archive)
-            await self.logger.log("archive_appended", turn=self.runtime.turn)
-        except Exception as e:  # noqa: BLE001 - archive is best-effort
-            await self.logger.log_failure("archive_failed", e)
+            # 7. Append an archive entry summarizing this turn (best-effort).
+            try:
+                summary = await self.archiver.summarize(
+                    session_id=str(self.runtime.turn),
+                    turns=self._history[-2:],
+                )
+                new_entry = M.ArchiveEntry(
+                    time=self._now_iso(),
+                    summary=summary,
+                )
+                self.archive = await self.archiver.append(new_entry, self.archive)
+                await self.logger.log("archive_appended", turn=self.runtime.turn)
+            except Exception as e:  # noqa: BLE001 - archive is best-effort
+                await self.logger.log_failure("archive_failed", e)
 
         # 8. Update runtime state
         self.runtime.turn += 1
@@ -459,10 +559,10 @@ class SI1Runtime:
         # ``<|channel>thought\n...\n<channel|>`` blocks for internal
         # reasoning. The ThoughtRouter below detects those (and the
         # legacy ``<think>``/``<reasoning>`` pairs) and routes their
-        # content separately from normal text. Neither channel is shown
-        # before the gate. The duellog stores the
-        # cleaned normal text so the four-hook parser and gate don't
-        # have to skip the reasoning block.
+        # content separately from normal text. Thought tokens are routed
+        # live to Speak; the completed phase is also boxed for review.
+        # The duellog stores cleaned normal text so the four-hook parser
+        # and gate do not have to skip the reasoning block.
         #
         # The Lucifer session is owned by ``amain()`` (one long-lived
         # ``async with runtime.lucifer, runtime.obi.generate:``) and must
@@ -470,10 +570,35 @@ class SI1Runtime:
         # for the chaos phase and reused the closed one for the rest of
         # the loop, which only worked by accident.
         tokens: list[str] = []
+        live_thought_open = False
+
+        async def _stream_thought(token: str) -> None:
+            nonlocal live_thought_open
+            if not token:
+                return
+            if hasattr(self.speaker, "open_thought"):
+                if not live_thought_open:
+                    await self.speaker.open_thought()
+                    live_thought_open = True
+                await self.speaker.write_thought(token)
+
+        async def _close_thought_stream() -> None:
+            nonlocal live_thought_open
+            if live_thought_open and hasattr(self.speaker, "close_thought"):
+                await self.speaker.close_thought()
+                live_thought_open = False
+
         thought_router = runtime_components.ThoughtRouter(
-            on_thought=lambda _token: None,
+            on_thought=_stream_thought,
             on_normal=lambda _token: None,
         )
+
+        async def _route_live_token(channel: str, token: str) -> None:
+            if channel == "reasoning":
+                await _stream_thought(token)
+            elif channel == "content":
+                await thought_router.feed(token)
+
         try:
             async def _on_parse_error(raw: str) -> None:
                 await self.duel_log.record(
@@ -485,7 +610,7 @@ class SI1Runtime:
 
             stream = await self.lucifer.astream_messages(
                 chaos_messages,
-                on_token=thought_router.feed,
+                on_live_token=_route_live_token,
                 on_parse_error=_on_parse_error,
             )
             async for token in stream:
@@ -503,8 +628,11 @@ class SI1Runtime:
             # ``raw_text`` populated. This fix drains the held-back
             # buffer at end-of-stream.
             await thought_router.flush()
+            await _close_thought_stream()
             chaos_result = stream.finalize()
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            await thought_router.flush()
+            await _close_thought_stream()
             partial_thought = thought_router.thought_text
             partial_draft = thought_router.normal_text or "".join(tokens).strip()
             if partial_thought:
@@ -690,10 +818,35 @@ class SI1Runtime:
         # body gets cut off mid-sentence.
         original_lucifer_sampling = self.lucifer.sampling
         self.lucifer.sampling = dict(config.LUCIFER_SAMPLING_REFINE)
+        live_thought_open = False
+
+        async def _stream_refine_thought(token: str) -> None:
+            nonlocal live_thought_open
+            if not token:
+                return
+            if hasattr(self.speaker, "open_thought"):
+                if not live_thought_open:
+                    await self.speaker.open_thought()
+                    live_thought_open = True
+                await self.speaker.write_thought(token)
+
+        async def _close_refine_thought_stream() -> None:
+            nonlocal live_thought_open
+            if live_thought_open and hasattr(self.speaker, "close_thought"):
+                await self.speaker.close_thought()
+                live_thought_open = False
+
         refine_router = runtime_components.ThoughtRouter(
-            on_thought=lambda _token: None,
+            on_thought=_stream_refine_thought,
             on_normal=lambda _token: None,
         )
+
+        async def _route_refine_live_token(channel: str, token: str) -> None:
+            if channel == "reasoning":
+                await _stream_refine_thought(token)
+            elif channel == "content":
+                await refine_router.feed(token)
+
         try:
             async def _on_refine_parse_error(raw: str) -> None:
                 await self.duel_log.record(
@@ -704,7 +857,7 @@ class SI1Runtime:
 
             refine_stream = await self.lucifer.astream_messages(
                 revise_messages,
-                on_token=refine_router.feed,
+                on_live_token=_route_refine_live_token,
                 on_parse_error=_on_refine_parse_error,
             )
             async for token in refine_stream:
@@ -715,11 +868,13 @@ class SI1Runtime:
             # ended with a possible tag prefix) is finally routed
             # to on_normal. Same fix as the chaos phase above.
             await refine_router.flush()
+            await _close_refine_thought_stream()
             mutation_raw = "".join(refine_tokens)
             mutation = refine_router.normal_text or mutation_raw.strip() or "(no visible Lucifer revision captured)"
             mutation_thought = refine_stream.thought_text
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             await refine_router.flush()
+            await _close_refine_thought_stream()
             partial_thought = refine_router.thought_text
             partial_revision = refine_router.normal_text or "".join(refine_tokens).strip()
             if partial_thought:
@@ -891,7 +1046,28 @@ class SI1Runtime:
         return datetime.now(timezone.utc).isoformat()
 
     @staticmethod
-    def _extract_hook_noun_phrases(critique_text: str) -> list[list[str]]:
+    def _content_words(text: str) -> set[str]:
+        stopwords = {
+            "the", "a", "an", "is", "are", "was", "were", "be", "been",
+            "being", "to", "of", "in", "on", "at", "for", "with", "by",
+            "and", "or", "but", "not", "no", "your", "you", "i", "we",
+            "they", "it", "this", "that", "as", "if", "then", "so", "do",
+            "does", "did", "have", "has", "had", "from", "into", "than",
+            "too", "very", "can", "could", "would", "should", "will", "may",
+            "might", "must", "shall", "our", "their", "its", "my", "his",
+            "her", "one", "two", "any", "all", "some", "such", "also",
+            "about", "which", "what", "when", "where", "why", "how", "here",
+            "there", "now", "more", "most", "other", "only", "own", "same",
+            "just", "because", "however", "principle", "conclusion", "reasoning",
+            "reevaluate",
+        }
+        return {
+            word for word in re.findall(r"[a-z0-9]+(?:['’-][a-z0-9]+)*", text.lower())
+            if len(word) >= 4 and word not in stopwords
+        }
+
+    @classmethod
+    def _extract_hook_noun_phrases(cls, critique_text: str) -> list[list[str]]:
         """Return up to 4 lists of noun-phrase tokens extracted from each
         critique hook's body. Each hook's content is lowercased and split
         into words; stopwords are filtered out; what remains is a set of
@@ -919,24 +1095,7 @@ class SI1Runtime:
                 if 0 <= other_idx < end:
                     end = other_idx
             body = lowered[start:end]
-            tokens = [w.strip(".,;:()[]\"'`") for w in body.split()]
-            # Drop very short tokens and common stopwords; keep content words.
-            stopwords = {"the", "a", "an", "is", "are", "was", "were", "be",
-                         "been", "being", "to", "of", "in", "on", "at", "for",
-                         "with", "by", "and", "or", "but", "not", "no", "your",
-                         "you", "i", "we", "they", "it", "this", "that", "as",
-                         "if", "then", "so", "do", "does", "did", "have", "has",
-                         "had", "from", "into", "than", "too", "very", "can",
-                         "could", "would", "should", "will", "may", "might",
-                         "must", "shall", "our", "their", "its", "my", "his",
-                         "her", "one", "two", "any", "all", "some", "such",
-                         "also", "about", "which", "what", "when", "where",
-                         "why", "how", "here", "there", "now", "more", "most",
-                         "other", "only", "own", "same", "so", "than", "too",
-                         "very", "just", "because", "however", "principle",
-                         "conclusion", "reasoning", "re-evaluate"}
-            content = [t for t in tokens if len(t) >= 4 and t not in stopwords]
-            result.append(content)
+            result.append(sorted(cls._content_words(body)))
         return result
 
     @classmethod
@@ -948,12 +1107,12 @@ class SI1Runtime:
     ) -> tuple[bool, list[str]]:
         """Runtime-side substantively-addressed check.
 
-        For each hook marked ``accepted``, at least TWO content words from
-        the hook's body in the critique must appear in the revised draft's
-        body (to reduce false positives from single word matches).
+        For each hook marked ``accepted``, at least TWO distinct whole content
+        words from that hook must appear in the revised body. This lexical check
+        is deterministic but cannot establish semantic engagement or paraphrase.
         For each hook marked ``disagreed``, the body must contain a
-        sentence beginning ``I disagree with hook N because …`` followed by
-        a substantive reason (at least 3 words after "because").
+        sentence beginning ``I disagree with hook N because …`` with at least
+        three distinct content words in the same sentence after "because".
         Hooks with no extractable content words require manual verification
         and are treated as unverified (not automatically honored).
 
@@ -961,22 +1120,26 @@ class SI1Runtime:
         """
         bits = payload.as_bits()
         nouns_per_hook = cls._extract_hook_noun_phrases(critique_text)
-        body_lower = body.lower()
+        body_words = cls._content_words(body)
         evidence: list[str] = []
         ok = True
         for i, (bit, nouns) in enumerate(zip(bits, nouns_per_hook), start=1):
             if bit == "disagreed":
                 marker = f"i disagree with hook {i} because"
-                if marker in body_lower:
-                    # Extract the reason part after "because"
-                    reason_start = body_lower.find(marker) + len(marker)
-                    reason = body_lower[reason_start:].strip()
-                    # Require at least 3 words in the reason to consider it substantive
-                    if len(reason.split()) >= 3:
-                        evidence.append(f"hook{i}=disagreed+justified")
+                sentence = next((
+                    part.strip() for part in re.split(r"(?<=[.!?])\s+|\n+", body)
+                    if part.strip().lower().startswith(marker)
+                ), None)
+                if sentence is not None:
+                    reason = sentence.lower()[len(marker):].strip()
+                    reason_words = cls._content_words(reason)
+                    if len(reason_words) >= 3:
+                        evidence.append(f"hook{i}=disagreed+justified ({len(reason_words)} reason words)")
                     else:
                         ok = False
-                        evidence.append(f"hook{i}=disagreed but reason too short: '{reason}'")
+                        evidence.append(
+                            f"hook{i}=disagreed but reason has only {len(reason_words)} content words"
+                        )
                 else:
                     ok = False
                     evidence.append(f"hook{i}=disagreed but no disagree-justification")
@@ -988,7 +1151,7 @@ class SI1Runtime:
                     ok = False  # Treat unverified as not passing the engagement check
                     continue
                 # Require at least TWO content words to match (reduces false positives)
-                matches = [n for n in nouns if n in body_lower]
+                matches = sorted(set(nouns) & body_words)
                 if len(matches) >= 2:
                     evidence.append(f"hook{i}=accepted+backed ({len(matches)} word matches)")
                 else:
@@ -1110,6 +1273,10 @@ async def build_runtime() -> SI1Runtime:
     if memory_error:
         print(f"    error: {memory_error}")
     print(f"  SQL history: {sql_note}")
+    print(
+        "  Content encryption: "
+        + ("AES-256-GCM enabled" if config.STORAGE_ENCRYPTION_KEY else "DISABLED")
+    )
     print("  Memory files:")
     for name, status in memory_files.items():
         print(f"    - {memory_paths[name]}: {status}")

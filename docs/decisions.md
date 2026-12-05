@@ -6,6 +6,39 @@
 
 ---
 
+## ADR-0011 — Treat SQLite audit stores as best-effort mirrors
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+
+### Context
+The runtime writes an authoritative JSONL audit record before attempting its
+SQLite mirror. A SQLite write error propagated after the JSONL append, causing
+logging infrastructure that is secondary to the audit stream to fail the
+current turn. Repeated mirror failures could also continue interrupting later
+turns.
+
+### Decision
+Keep JSONL as the authoritative audit stream and make SQLite writes
+best-effort when invoked through the runtime's dual adapters. On the first
+SQLite write error, emit one visible warning and disable only that adapter's
+mirror for the rest of the process. Do not retry, queue, or replay writes
+automatically. Primary JSONL errors and direct calls to SQL sinks continue to
+raise normally.
+
+### Consequences
+- A SQLite outage does not fail a turn after its JSONL record has been
+  successfully written.
+- The database may be incomplete after a mirror failure. Operators must
+  inspect and reconcile it from the authoritative JSONL stream before
+  restarting; there is no automatic backfill.
+- Startup health checks continue to report SQL errors, and each degraded
+  mirror warns once when a write first fails.
+- This contract applies to local SQLite mirrors and does not imply a
+  PostgreSQL ledger or transactional consistency across the two stores.
+
+---
+
 ## ADR-0005 — Standardize on OpenAI-style tool calling
 
 - **Date:** 2026-09-15
@@ -56,7 +89,44 @@ Serialize each memory object to a same-directory temporary file, flush and sync 
 ### Consequences
 - An interrupted individual write leaves the previous destination intact, subject to filesystem/platform guarantees.
 - The runtime, facts, and archive files are still separate replacements, not a single transaction.
-- Corrupt/unreadable files still need a separate recovery or quarantine policy; default-on-load is not recovery.
+- Corrupt, empty, unreadable, and invalid-encoding files are now backed up when possible and write-blocked for the current `MemoryStore` until a successful reload. Startup continues in per-file degraded mode using defaults, but that path is not overwritten. This is not a transaction across all three files; see `todos.md` for remaining failure-policy limits.
+
+## ADR-0008 — Keep rejected turns out of durable semantic memory
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+
+### Decision
+An override marker acknowledges the current rejection only. It cannot bypass the gate or publish rejected material. Rejected turns remain in the bounded transcript and runtime state for continuity, but are excluded from fact extraction and archive summarization.
+
+### Consequences
+- The runtime can report and audit that a turn was rejected without treating its content as accepted memory.
+- The marker is not a cryptographic signature, and a later prompt is a new turn rather than a release of the rejected result.
+
+## ADR-0009 — Preserve claim provenance and uncertainty
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+
+### Decision
+Persist source speaker, source turn when known, extraction method, evidence span, assertion type, and confidence with each new fact. User statements are labeled `user_claim`; assistant regex matches and LLM enrichment are labeled as inferences. Prompt context presents these entries as unverified, not as established truths.
+
+### Consequences
+- Legacy facts remain loadable without provenance.
+- Confidence values are policy labels, not calibrated probabilities; validation does not independently verify claims.
+
+## ADR-0010 — Opt-in AES-GCM for selected SI-1 content
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+
+### Decision
+Use `cryptography`'s AES-256-GCM implementation for memory JSON and duel content in JSONL and SQLite. A base64url 32-byte key is provided out of band through `SI1_ENCRYPTION_KEY`; the runtime never creates or stores key material. Plaintext migration and key rotation preserve encrypted recovery copies.
+
+### Consequences
+- Encryption is not active until the operator provisions a key; startup reports whether it is enabled.
+- The execution log, SQLite query metadata, old plaintext backups, filesystem snapshots, and secure erasure are outside this feature's guarantees.
+- Losing the key makes protected data unrecoverable. Full details are in `docs/storage-encryption.md`.
 
 ---
 

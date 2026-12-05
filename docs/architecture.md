@@ -4,7 +4,7 @@
 > **Framework:** SI-1 (System Intelligence – Generation 1) / Sovereign Cognitive OS  
 > **Protocol:** *Protokol Časne Saradnje* (Protocol of Honorable Collaboration)  
 > **Author:** Milos "Digital Lucifer" Preocanin  
-> **Status:** Operational Dual-Instance Micro-Kernel (`v6.0-duel-4B-community`) & Decentralized Specification  
+> **Status:** Operational Dual-Instance Micro-Kernel (`v7.0-riseofthelegend`) & Decentralized Specification
 > **Overview & Setup:** [Main README.md](../README.md)  
 
 ---
@@ -225,7 +225,7 @@ approve(proposal_id: ProposalID, signatures: List[Signature]) -> NewConstitution
 ### Formal Security Guarantees
 - **P1 (Immutable History Preservation):** All accepted turns are permanently recorded in append-only cryptographic storage.
 - **P2 (Separation of Execution & Governance):** The entity generating thought ($R$) can never amend its own governing rules ($G$).
-- **P3 (Full Auditability of All Interactions):** Complete transcripts (including raw drafts, thoughts, and critiques) are logged in unredacted form to `duellog.json`.
+- **P3 (Full Auditability of All Interactions):** Complete transcripts (including raw drafts, thoughts, and critiques) are logged to `duellog.json`. When `SI1_ENCRYPTION_KEY` is configured, record contents are authenticated-encrypted at rest; the runtime's in-memory audit view remains readable to the Architect.
 - **P4 (Mandatory Observer Challenge):** Every runtime draft is subjected to independent four-hook evaluation before output release.
 - **P5 (Controlled Constitutional Evolution):** Constitutional modifications proceed solely via formal multi-party governance.
 
@@ -261,7 +261,7 @@ During Phase 3, Lucifer must sign the revision:
 accepted|accepted|accepted|disagreed
 ```
 - If a bit is `disagreed`, the first sentence of the revision must state: `I disagree with hook N because ...`.
-- The runtime verifies that for each `accepted` bit, noun phrases from Obi's critique are substantively addressed in the body.
+- The runtime requires two distinct whole content-word matches for each `accepted` bit and three distinct content words in the same disagreement sentence for each `disagreed` bit. This is a deterministic lexical heuristic, not semantic verification; it can accept irrelevant overlap and reject paraphrases.
 
 ### 7.3 Epistemic Meta Block Specification
 Lucifer may append a structured metadata block to revised drafts:

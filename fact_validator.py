@@ -31,14 +31,20 @@ class FactValidator:
         self.max_length = max_length
         self.default_confidence = default_confidence
 
-    def validate(self, candidates: Iterable[str], existing: list[Fact]) -> FactValidationResult:
+    def validate(
+        self,
+        candidates: Iterable[str],
+        existing: list[Fact],
+        provenance: list[dict[str, object]] | None = None,
+    ) -> FactValidationResult:
         result = FactValidationResult()
+        provenance = provenance or []
         
         # Uses getattr to safely read either 'statement' or 'text' properties dynamically
         seen = {self._key(getattr(fact, "statement", getattr(fact, "text", str(fact)))) for fact in existing}
         next_id = max((getattr(fact, "id", 0) for fact in existing), default=0) + 1
 
-        for candidate in candidates:
+        for index, candidate in enumerate(candidates):
             normalized = self.normalize(candidate)
             if not self._is_valid(normalized):
                 result.rejected.append(candidate)
@@ -53,20 +59,36 @@ class FactValidator:
                 continue
 
             now = utc_timestamp()
-            
-            # Creates a Fact object that supports both 'statement' and fallback property mappings
-            fact_kwargs = {
-                "id": next_id,
-                "confidence": self.default_confidence,
-                "created": now,
-                "updated": now,
-                "status": "active",
-            }
-            # Assigns string content to the canonical 'statement' field.
-            # (Legacy 'text' alias is handled by Fact.from_dict on load, not here.)
-            fact_kwargs["statement"] = normalized
-                
-            fact = Fact(**fact_kwargs)
+            details = provenance[index] if index < len(provenance) else {}
+            source_speaker = details.get("source_speaker")
+            source_turn = details.get("source_turn")
+            extraction_method = details.get("extraction_method")
+            evidence_span = details.get("evidence_span")
+            assertion_type = details.get("assertion_type")
+            confidence = details.get("confidence", self.default_confidence)
+            fact = Fact(
+                id=next_id,
+                statement=normalized,
+                confidence=(
+                    float(confidence)
+                    if isinstance(confidence, (int, float))
+                    else self.default_confidence
+                ),
+                created=now,
+                updated=now,
+                status="active",
+                source_speaker=(
+                    source_speaker if isinstance(source_speaker, str) else None
+                ),
+                source_turn=source_turn if isinstance(source_turn, int) else None,
+                extraction_method=(
+                    extraction_method if isinstance(extraction_method, str) else None
+                ),
+                evidence_span=evidence_span if isinstance(evidence_span, str) else None,
+                assertion_type=(
+                    assertion_type if isinstance(assertion_type, str) else None
+                ),
+            )
             result.facts.append(fact)
             seen.add(key)
             next_id += 1

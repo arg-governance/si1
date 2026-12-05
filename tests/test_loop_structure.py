@@ -121,6 +121,34 @@ class TestSinglePassFourPhaseLoop(unittest.TestCase):
                 f"Expected {name!r} in si1.py (one of the four phases).",
             )
 
+    def test_lucifer_duel_phases_stream_thought_tokens(self) -> None:
+        """Chaos and refine must forward both inline and reasoning-channel
+        Lucifer thoughts to a live Speak thought stream."""
+        func = self._find_function(self.tree, "_generate_with_observer")
+        self.assertIsNotNone(func)
+
+        astream_calls = [
+            node for node in ast.walk(func)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "astream_messages"
+        ]
+        self.assertEqual(len(astream_calls), 2)
+
+        for call in astream_calls:
+            keyword_names = {keyword.arg for keyword in call.keywords}
+            self.assertIn(
+                "on_live_token",
+                keyword_names,
+                "Lucifer thought tokens must bypass the tool-loop buffer.",
+            )
+
+        self.assertGreaterEqual(
+            self.src.count("open_thought()"),
+            2,
+            "Chaos and refine need separate live thought-stream lifecycles.",
+        )
+
     def test_single_round_assert_in_place(self) -> None:
         """A defensive ``assert MAX_DUEL_ROUNDS == 1`` must be present
         in ``_generate_with_observer`` so a future change can't silently

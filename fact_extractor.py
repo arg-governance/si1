@@ -5,8 +5,15 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from config import FACT_PATTERNS
+
+
+@dataclass(frozen=True)
+class ExtractedFact:
+    statement: str
+    evidence_span: str
 
 
 class AbstractFactExtractor(ABC):
@@ -24,23 +31,25 @@ class RegexFactExtractor(AbstractFactExtractor):
         self.patterns = tuple(patterns)
 
     def extract(self, user_input: str, model_output: str) -> list[str]:
-        facts = []
-        
-        # We process user_input and model_output together but track text cleanly
         text = f"{user_input} {model_output}"
+        return [candidate.statement for candidate in self.extract_candidates(text)]
 
+    def extract_candidates(self, text: str) -> list[ExtractedFact]:
+        facts: list[ExtractedFact] = []
         for pattern in self.patterns:
-            # Using case-insensitive flag rather than forcing lower() to preserve proper nouns (like name abbreviations)
-            for match in re.findall(pattern, text, re.IGNORECASE):
-                candidate = match.strip()
-                if not candidate:
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                evidence = (
+                    match.group(1).strip()
+                    if match.lastindex
+                    else match.group(0).strip()
+                )
+                if not evidence:
                     continue
-                
-                # Check the pattern type to avoid blindly pasting "I am" in front of system architecture facts
-                if "name" in pattern or "i am" in pattern or "call me" in pattern:
-                    facts.append(f"I am {candidate}")
-                else:
-                    # Preserves the pure structural assertion exactly as written (e.g. "SI-1 utilizes multi-layer governance")
-                    facts.append(candidate)
 
+                if any(marker in pattern.lower() for marker in ("name", "i am", "call me")):
+                    statement = f"I am {evidence}"
+                else:
+                    statement = evidence
+
+                facts.append(ExtractedFact(statement=statement, evidence_span=evidence))
         return facts

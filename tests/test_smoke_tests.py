@@ -1,4 +1,4 @@
-﻿"""Smoke tests for the SI-1 messages pipeline, ThoughtRouter, and
+"""Smoke tests for the SI-1 messages pipeline, ThoughtRouter, and
 Speak thought channel.
 
 These tests are pure-Python (no LLM server required) and run on
@@ -315,6 +315,76 @@ class TestSmoke(unittest.TestCase):
             asyncio.run(check(Path(temp_dir)))
         print("PASS: dual logger writes exactly once to JSONL and SQLite")
 
+    def test_6e_sql_mirror_failure_degrades_without_failing_jsonl(self) -> None:
+        import asyncio
+        import json
+        import sqlite3
+        import tempfile
+        from contextlib import redirect_stderr
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from logger import DuelLog, Logger
+        from si1 import DualDuelLog, DualLogger
+
+        async def check(root: Path) -> None:
+            run_path = root / "runlog.jsonl"
+            duel_path = root / "duellog.json"
+            run_sql = SimpleNamespace(
+                log=AsyncMock(
+                    side_effect=sqlite3.OperationalError("database is locked")
+                ),
+                log_failure=AsyncMock(),
+            )
+            duel_sql = SimpleNamespace(
+                record=AsyncMock(
+                    side_effect=sqlite3.OperationalError("database is locked")
+                )
+            )
+            run_sink = DualLogger(Logger(run_path), run_sql)
+            duel_sink = DualDuelLog(DuelLog(duel_path), duel_sql)
+            warnings = StringIO()
+
+            with redirect_stderr(warnings):
+                await run_sink.log("run_one")
+                await run_sink.log("run_two")
+                await duel_sink.record(1, 0, "draft", "lucifer", "duel one")
+                await duel_sink.record(2, 0, "draft", "lucifer", "duel two")
+
+            self.assertEqual(len(run_path.read_text(encoding="utf-8").splitlines()), 2)
+            duel_entries = [
+                json.loads(line)
+                for line in duel_path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(duel_entries), 2)
+            self.assertEqual(run_sql.log.await_count, 1)
+            self.assertEqual(duel_sql.record.await_count, 1)
+            warning_text = warnings.getvalue()
+            self.assertEqual(warning_text.count("SQLite execution mirror failed"), 1)
+            self.assertEqual(warning_text.count("SQLite duel mirror failed"), 1)
+            self.assertIn("JSONL remains the source of truth", warning_text)
+
+            class FailedJsonl:
+                async def log(self, event: str, **detail: object) -> None:
+                    raise OSError("JSONL write failed")
+
+                async def log_failure(
+                    self, event: str, error: BaseException, **detail: object
+                ) -> None:
+                    raise OSError("JSONL write failed")
+
+            untouched_sql = SimpleNamespace(
+                log=AsyncMock(),
+                log_failure=AsyncMock(),
+            )
+            with self.assertRaisesRegex(OSError, "JSONL write failed"):
+                await DualLogger(FailedJsonl(), untouched_sql).log("must_surface")
+            untouched_sql.log.assert_not_awaited()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            asyncio.run(check(Path(temp_dir)))
+        print("PASS: SQLite mirror failures degrade without hiding JSONL failures")
+
     def test_7_default_lucifer_tools_are_in_payload(self) -> None:
         from runtime_components import Generate  # noqa: WPS433
 
@@ -397,6 +467,97 @@ class TestSmoke(unittest.TestCase):
         self.assertGreater(config.OBI_SAMPLING_GATE["temperature"], 0.0)
         print("PASS: gate temperature is set to a realistic nonzero value")
 
+    def test_9c_aligned_payload_requires_exactly_four_bits(self) -> None:
+        from models import find_aligned_payload  # noqa: WPS433
+
+        for line in (
+            "accepted|accepted",
+            "accepted|accepted|accepted|accepted|disagreed",
+        ):
+            with self.subTest(line=line):
+                token_present, payload, _body = find_aligned_payload(
+                    f"[ALIGNED]:\n{line}\nresponse"
+                )
+                self.assertTrue(token_present)
+                self.assertIsNone(payload)
+        print("PASS: aligned payload rejects missing or extra bits")
+
+    def test_9d_gate_engagement_requires_distinct_whole_word_evidence(self) -> None:
+        from models import GatePayload
+        from si1 import SI1Runtime  # noqa: WPS433
+
+        critique = (
+            "You arrived at this conclusion because: causal mechanism premise.\n"
+            "However, you overlooked: boundary condition omission.\n"
+            "Remember our constitutional principle: constitutional transparency criterion.\n"
+            "Re-evaluate your reasoning: compare counterexamples carefully."
+        )
+        payload = GatePayload()
+        body = (
+            "Boundary condition omission. Constitutional transparency criterion. "
+            "Compare counterexamples carefully. causal causal."
+        )
+        ok, evidence = SI1Runtime._verify_payload_engagement(payload, body, critique)
+        self.assertFalse(ok)
+        self.assertIn("only one word match", evidence[0])
+
+        empty_ok, empty_evidence = SI1Runtime._verify_payload_engagement(
+            GatePayload(), "", ""
+        )
+        self.assertFalse(empty_ok)
+        self.assertTrue(all("unverified" in item for item in empty_evidence))
+
+        short_ok, short_evidence = SI1Runtime._verify_payload_engagement(
+            GatePayload(),
+            "A causal mechanism and premise are discussed.",
+            "You arrived at this conclusion because: x.",
+        )
+        self.assertFalse(short_ok)
+        self.assertTrue(all("unverified" in item for item in short_evidence))
+
+        paraphrase_ok, paraphrase_evidence = SI1Runtime._verify_payload_engagement(
+            GatePayload(),
+            "The explanation links events and draws a conclusion. "
+            "Boundary condition omission. Constitutional transparency criterion. "
+            "Compare counterexamples carefully.",
+            critique,
+        )
+        self.assertFalse(paraphrase_ok)
+        self.assertIn("no word matches", paraphrase_evidence[0])
+        print("PASS: gate engagement fails closed on empty, paraphrased, or single-word evidence")
+
+    def test_9e_disagreement_reason_is_checked_within_its_sentence(self) -> None:
+        from models import GatePayload
+        from si1 import SI1Runtime  # noqa: WPS433
+
+        critique = (
+            "You arrived at this conclusion because: causal mechanism premise.\n"
+            "However, you overlooked: boundary condition omission.\n"
+            "Remember our constitutional principle: constitutional transparency criterion.\n"
+            "Re-evaluate your reasoning: compare counterexamples carefully."
+        )
+        payload = GatePayload(arrived="disagreed")
+        body = (
+            "I disagree with hook 1 because short. This later sentence has enough "
+            "words to be substantive. Boundary condition omission. "
+            "Constitutional transparency criterion. Compare counterexamples carefully."
+        )
+        ok, evidence = SI1Runtime._verify_payload_engagement(payload, body, critique)
+        self.assertFalse(ok)
+        self.assertIn("only 1 content words", evidence[0])
+
+        body_with_reason = (
+            "I disagree with hook 1 because counterexample contradicts premises. "
+            "Boundary condition omission. Constitutional transparency criterion. "
+            "Compare counterexamples carefully."
+        )
+        ok, evidence = SI1Runtime._verify_payload_engagement(
+            payload, body_with_reason, critique
+        )
+        self.assertTrue(ok)
+        self.assertIn("disagreed+justified", evidence[0])
+        print("PASS: disagreement justification must be substantive in its own sentence")
+
     def test_10_generate_supports_tool_calls(self) -> None:
         from runtime_components import Generate  # noqa: WPS433
 
@@ -470,7 +631,7 @@ class TestSmoke(unittest.TestCase):
             requests: list[list[dict[str, object]]] = []
             executed: list[str] = []
 
-            async def fake_stream(messages, on_parse_error=None):
+            async def fake_stream(messages, on_parse_error=None, on_live_token=None):
                 requests.append(messages)
                 if len(requests) == 1:
                     yield ("meta", {"tool_calls": [{
@@ -503,6 +664,51 @@ class TestSmoke(unittest.TestCase):
 
         asyncio.run(exercise())
         print("PASS: streaming messages execute and replay tool calls")
+
+    def test_11c_live_thought_callback_precedes_tool_loop_buffer(self) -> None:
+        from runtime_components import Generate  # noqa: WPS433
+
+        async def exercise() -> None:
+            gen = Generate(
+                http_url="http://127.0.0.1:666",
+                model="gemma-4-E4B-it-qat-UD-Q4_K_XL",
+            )
+            callback_called = asyncio.Event()
+            release_response = asyncio.Event()
+            live_tokens: list[tuple[str, str]] = []
+
+            async def fake_stream(_messages, on_parse_error=None):
+                yield ("reasoning", "thinking ")
+                await release_response.wait()
+                yield ("content", "answer")
+
+            async def on_live_token(channel: str, text: str) -> None:
+                live_tokens.append((channel, text))
+                callback_called.set()
+
+            gen._astream_http_messages = fake_stream
+            stream = await gen.astream_messages(
+                [{"role": "user", "content": "Think"}],
+                on_live_token=on_live_token,
+            )
+            consumer = asyncio.create_task(self._collect_stream(stream))
+            await asyncio.wait_for(callback_called.wait(), timeout=1)
+
+            self.assertEqual(live_tokens, [("reasoning", "thinking ")])
+            self.assertFalse(release_response.is_set())
+            release_response.set()
+            self.assertEqual(await consumer, ["", "answer"])
+            self.assertEqual(
+                live_tokens,
+                [("reasoning", "thinking "), ("content", "answer")],
+            )
+
+        asyncio.run(exercise())
+        print("PASS: thought callback runs before buffered response completes")
+
+    @staticmethod
+    async def _collect_stream(stream) -> list[str]:
+        return [token async for token in stream]
 
     def test_12_speaker_tracks_obi_gate_output(self) -> None:
         from runtime_components import Speak  # noqa: WPS433
@@ -571,16 +777,16 @@ class TestSmoke(unittest.TestCase):
                 self.lines.append(text)
 
         class FakeStream:
-            def __init__(self, chunks: list[str], on_token) -> None:
+            def __init__(self, chunks: list[str], on_live_token) -> None:
                 self.chunks = chunks
-                self.on_token = on_token
+                self.on_live_token = on_live_token
                 self.thought_text = ""
                 self.finish_reason = "stop"
 
             async def __aiter__(self):
                 for chunk in self.chunks:
-                    if self.on_token is not None:
-                        result = self.on_token(chunk)
+                    if self.on_live_token is not None:
+                        result = self.on_live_token("content", chunk)
                         if asyncio.iscoroutine(result):
                             await result
                     yield chunk
@@ -597,8 +803,8 @@ class TestSmoke(unittest.TestCase):
                     ["<|channel>thought\nprivate refine reasoning<channel|>", revision],
                 ]
 
-            async def astream_messages(self, _messages, on_token=None, **_kwargs):
-                return FakeStream(self.responses.pop(0), on_token)
+            async def astream_messages(self, _messages, on_live_token=None, **_kwargs):
+                return FakeStream(self.responses.pop(0), on_live_token)
 
         class FakeObi:
             generate = SimpleNamespace(sampling={"temperature": 0.3})

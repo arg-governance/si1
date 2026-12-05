@@ -4,11 +4,11 @@
 
 | Version | Supported          |
 | :------ | :----------------- |
-| v6.0.x  | ✅ Active          |
-| < v6.0  | ❌ End of life     |
+| v7.0.x  | ✅ Active          |
+| < v7.0  | ❌ End of life     |
 
 The kernel is in pre-1.0 development. Security fixes are applied to the
-`v6.0-duel-4B-community` branch and tagged releases only.
+`v7.0-riseofthelegend` branch and tagged releases only.
 
 ## Reporting a Vulnerability
 

@@ -94,6 +94,59 @@ VM, init-level service) must publish modifications under the same license.
 See `LICENSE-NOTICE` for the rationale.
 ````
 
+## 4.1. Release notes → v7.0-riseofthelegend
+
+> Use this text as the body of the GitHub release after the branch has been
+> validated and pushed. Create the tag `v7.0-riseofthelegend` at the release
+> commit and use the exact title below.
+
+````markdown
+## SI-1 v7.0 — Rise of the Legend
+
+This release hardens SI-1's local-first dual-model runtime, provenance-aware
+memory, and audit storage behavior.
+
+### Highlights
+
+- Defines `[OVERRIDE]: <reason>` as an acknowledgment-only marker: it cannot
+  bypass the gate or release rejected content. Rejected turns remain in
+  bounded history but do not update facts or archives.
+- Adds fact provenance fields for source speaker, turn, extraction method,
+  evidence span, assertion type, and confidence. Claims and inferences remain
+  explicitly unverified.
+- Adds optional AES-256-GCM encryption for memory JSON, duel JSONL record
+  contents, and SQLite duel text/metadata, with plaintext migration,
+  encrypted recovery copies, and offline key rotation.
+- Makes SQLite audit stores best-effort mirrors. JSONL remains authoritative;
+  a failed mirror warns once and disables itself until restart instead of
+  failing the turn. Missed SQL rows are not queued or backfilled.
+- Improves memory corruption recovery, streaming thought visibility, and
+  deterministic gate-evidence checks.
+- Documents the Rails UI and Python service setup for Windows and antiX/Linux.
+
+### Verification
+
+- `python -m unittest discover -s tests -p "test_*.py" -q` — 70 tests pass.
+- No live model-server integration test is claimed by this release.
+- Storage encryption is opt-in and remains inactive until an operator
+  provisions `SI1_ENCRYPTION_KEY`. Key management and backups are operator
+  responsibilities; see `docs/storage-encryption.md`.
+
+### Known limitations
+
+- SQLite is a local best-effort query mirror, not a transactional ledger.
+  After a mirror failure, inspect and reconcile it from JSONL before restart.
+- The deterministic gate evidence checks are lexical heuristics, not semantic
+  proof; the observer's semantic judgment remains model-dependent.
+- Encryption does not cover the redacted execution log, SQLite query metadata,
+  filesystem snapshots, or pre-encryption backups.
+- This project is not a DLT network or a demonstrated alignment solution.
+
+### License
+
+AGPL-3.0-or-later. See `LICENSE` and `LICENSE-NOTICE`.
+````
+
 ---
 
 ## 5. Issue templates (optional but recommended)

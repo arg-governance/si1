@@ -284,6 +284,7 @@ class Generate:
         messages: list[dict[str, str]],
         max_rounds: int = 3,
         on_parse_error: Optional[Callable[[str], Any]] = None,
+        on_live_token: Optional[Callable[[str, str], Any]] = None,
     ) -> AsyncIterator[tuple[str, Any]]:
         """Stream completions while executing and replaying OpenAI tool calls.
 
@@ -320,6 +321,10 @@ class Generate:
                 elif channel == "meta":
                     continue
                 else:
+                    if on_live_token is not None and channel in {"content", "reasoning"}:
+                        result = on_live_token(channel, value)
+                        if inspect.isawaitable(result):
+                            await result
                     response_chunks.append((channel, value))
 
             if not tool_call_parts:
@@ -423,16 +428,22 @@ class Generate:
         on_token: Optional[Callable[[str], None]] = None,
         on_thought_token: Optional[Callable[[str], None]] = None,
         on_parse_error: Optional[Callable[[str], None]] = None,
+        on_live_token: Optional[Callable[[str, str], Any]] = None,
     ) -> "AsyncTokenStream":
         """Streaming variant that passes a real ChatML ``messages`` list.
 
         See :meth:`run_messages` for the rationale. ``on_token`` and
         ``on_thought_token`` and ``on_parse_error`` are the same
-        callbacks as :meth:`astream`.
+        callbacks as :meth:`astream`. ``on_live_token`` receives
+        ``(channel, text)`` directly from the HTTP stream, before the
+        tool-call loop buffers response chunks to determine whether a
+        tool call was requested.
         """
         if self.backend == "legacy_http":
             inner = self._astream_tool_loop_messages(
-                messages, on_parse_error=on_parse_error,
+                messages,
+                on_parse_error=on_parse_error,
+                on_live_token=on_live_token,
             )
         else:
             raise ValueError(f"Unknown LLM backend: {self.backend}")
@@ -1052,7 +1063,7 @@ class Memorize:
     async def update(
         self,
         existing: list[M.Fact],
-        conversation: list[dict[str, str]],
+        conversation: list[dict[str, Any]],
     ) -> MemoryUpdateResult:
         # Local imports keep module load fast and avoid circulars
         from fact_extractor import RegexFactExtractor
@@ -1065,28 +1076,54 @@ class Memorize:
         # RegexFactExtractor.extract(user_input, model_output) takes both;
         # the assistant turn plays the role of model_output.
         candidates: list[str] = []
+        provenance: list[dict[str, object]] = []
         for turn in conversation:
-            if turn.get("role") == "assistant":
-                candidates.extend(
-                    regex.extract(user_input="", model_output=turn["content"])
-                )
+            speaker = turn.get("role")
+            if speaker not in {"user", "assistant"}:
+                continue
+            for extracted in regex.extract_candidates(turn.get("content", "")):
+                candidates.append(extracted.statement)
+                is_user_claim = speaker == "user"
+                provenance.append({
+                    "source_speaker": speaker,
+                    "source_turn": turn.get("turn"),
+                    "extraction_method": "regex",
+                    "evidence_span": extracted.evidence_span,
+                    "assertion_type": (
+                        "user_claim" if is_user_claim else "assistant_inference"
+                    ),
+                    "confidence": 0.8 if is_user_claim else 0.4,
+                })
 
         # Optional LLM enrichment when regex returns nothing
         if not candidates:
             enrichment_prompt = (
-                "Extract any durable, user-stated facts from the conversation. "
-                "Return each on its own line. If none, return an empty string.\n\n"
-                + "\n".join(t.get("content", "") for t in conversation)
+                "Identify candidate durable claims from the conversation below. "
+                "Do not present model inferences as user-confirmed facts. "
+                "Return each candidate on its own line. If none, return an "
+                "empty string.\n\n"
+                + "\n".join(
+                    f"{turn.get('role', 'unknown')}: {turn.get('content', '')}"
+                    for turn in conversation
+                )
             )
             res = await self.generate.run(enrichment_prompt)
             for line in res.text.splitlines():
                 line = line.strip(" -\t")
                 if line:
                     candidates.append(line)
+                    provenance.append({
+                        "source_speaker": "model",
+                        "source_turn": None,
+                        "extraction_method": "llm_enrichment",
+                        "evidence_span": line,
+                        "assertion_type": "model_inference",
+                        "confidence": 0.3,
+                    })
 
         # Validate using FactValidator's batch signature. The result is a
         # FactValidationResult carrying facts[], rejected[], warnings[].
-        validation = validator.validate(candidates, existing)
+        validation = validator.validate(candidates, existing, provenance=provenance)
         valid: list[M.Fact] = list(validation.facts)
 
         # Dedup against existing (FactValidator already dedups within the
@@ -1126,7 +1163,7 @@ class ArchiveManager:
     async def summarize(
         self,
         session_id: str,
-        turns: list[dict[str, str]],
+        turns: list[dict[str, Any]],
     ) -> str:
         joined = "\n".join(
             f"{t.get('role','?').upper()}: {t.get('content','')}" for t in turns

@@ -8,6 +8,30 @@ Rails serves the browser UI and proxies chat requests to the Python SI-1 service
 - Python 3.10+ and the project dependencies from the repository root
 - Lucifer and Obi `llama-server` processes reachable at the configured SI-1 URLs
 
+## Optional content encryption
+
+SI-1 storage encryption is opt-in. Without a key, the Python service continues
+to write memory and duel content in plaintext. To enable encryption, provide a
+base64url-encoded key that decodes to exactly 32 random bytes as
+`SI1_ENCRYPTION_KEY` in the environment of the Python service. Retrieve the key
+from an OS-managed secret store; do not commit it, put it in a `.env` file, or
+save its literal value in shell history. For example, set it in the same
+terminal before starting the service:
+
+```bash
+export SI1_ENCRYPTION_KEY="<retrieve-key-from-secret-store>"
+```
+
+```powershell
+$env:SI1_ENCRYPTION_KEY = "<retrieve-key-from-secret-store>"
+```
+
+After startup, confirm the Python service reports
+`Content encryption: AES-256-GCM enabled`. Keep the key securely backed up:
+encrypted data cannot be recovered if the key is lost. For key generation,
+legacy-data migration, protected-data scope, and rotation, see
+[the storage encryption guide](../docs/storage-encryption.md).
+
 ## antiX 26 Linux Setup
 
 Open a terminal from the repository root. Install the system packages needed by

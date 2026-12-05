@@ -8,14 +8,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import aiosqlite
 
 import config
+from secure_storage import (
+    ENCRYPTED_PREFIX,
+    StorageCipher,
+    StorageKeyUnavailable,
+)
 
 
 # Detail keys whose values are treated as potentially-sensitive content
@@ -90,6 +98,10 @@ class SQLLogger:
         self._initialized = False
 
     async def _initialize_db(self) -> None:
+        async with self._lock:
+            await self._initialize_db_once()
+
+    async def _initialize_db_once(self) -> None:
         """Initialize the SQLite database with required tables."""
         if self._initialized:
             return
@@ -190,9 +202,11 @@ class SQLDuelLog:
 
     def __init__(self,
                  log_file: Path = config.DUEL_LOG_FILE,
-                 db_file: Optional[Path] = None) -> None:
+                 db_file: Optional[Path] = None,
+                 encryption_key: str | bytes | None = config.STORAGE_ENCRYPTION_KEY) -> None:
         self.log_file = log_file  # Used only to derive the default database path.
         self.db_file = db_file or (log_file.parent / f"{log_file.stem}.db")
+        self.cipher = StorageCipher(encryption_key) if encryption_key else None
         self._lock = asyncio.Lock()
         self._initialized = False
 
@@ -203,6 +217,8 @@ class SQLDuelLog:
 
         self.db_file.parent.mkdir(parents=True, exist_ok=True)
         async with aiosqlite.connect(self.db_file) as db:
+            if self.cipher is not None:
+                await db.execute("PRAGMA secure_delete = ON")
             # Create duel_log table
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS duel_log (
@@ -239,9 +255,97 @@ class SQLDuelLog:
                 CREATE INDEX IF NOT EXISTS idx_duel_log_turn_kind ON duel_log(turn, kind)
             """)
 
+            if self.cipher is not None:
+                await self._encrypt_existing_rows(db)
             await db.commit()
+            if self.cipher is not None:
+                await db.execute("VACUUM")
 
         self._initialized = True
+
+    async def _encrypt_existing_rows(self, db: aiosqlite.Connection) -> None:
+        async with db.execute("SELECT id, text, meta FROM duel_log") as cursor:
+            rows = await cursor.fetchall()
+        updates: list[tuple[str, str, int]] = []
+        legacy_rows: list[dict[str, Any]] = []
+        for row_id, text, meta in rows:
+            stored_text = str(text)
+            stored_meta = str(meta)
+            legacy = False
+            if stored_text.startswith(ENCRYPTED_PREFIX.decode("ascii")):
+                self.cipher.decrypt_text(stored_text)
+            else:
+                stored_text = self.cipher.encrypt_text(stored_text)
+                legacy = True
+            if stored_meta.startswith(ENCRYPTED_PREFIX.decode("ascii")):
+                self.cipher.decrypt_text(stored_meta)
+            else:
+                stored_meta = self.cipher.encrypt_text(stored_meta)
+                legacy = True
+            if stored_text != text or stored_meta != meta:
+                updates.append((stored_text, stored_meta, row_id))
+            if legacy:
+                legacy_rows.append({
+                    "id": row_id,
+                    "text": text,
+                    "meta": meta,
+                })
+        if legacy_rows:
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            backup = self.db_file.with_name(
+                f"{self.db_file.stem}.migration.{timestamp}{self.db_file.suffix}.enc"
+            )
+            payload = self.cipher.encrypt(
+                json.dumps(legacy_rows, ensure_ascii=False).encode("utf-8")
+            )
+            await asyncio.to_thread(self._write_encrypted_backup, backup, payload)
+        for stored_text, stored_meta, row_id in updates:
+            await db.execute(
+                "UPDATE duel_log SET text = ?, meta = ? WHERE id = ?",
+                (stored_text, stored_meta, row_id),
+            )
+
+    @staticmethod
+    def _write_encrypted_backup(path: Path, payload: bytes) -> None:
+        temporary_path: str | None = None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            descriptor, temporary_path = tempfile.mkstemp(
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                dir=path.parent,
+            )
+            with os.fdopen(descriptor, "wb") as target:
+                target.write(payload)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary_path, path)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
+
+    def _decode_rows(self, rows: list[aiosqlite.Row]) -> list[dict[str, Any]]:
+        decoded = []
+        prefix = ENCRYPTED_PREFIX.decode("ascii")
+        for row in rows:
+            item = dict(row)
+            text = str(item["text"])
+            meta = str(item["meta"])
+            if text.startswith(prefix) or meta.startswith(prefix):
+                if self.cipher is None:
+                    raise StorageKeyUnavailable(
+                        "duel database content is encrypted; configure SI1_ENCRYPTION_KEY"
+                    )
+                item["text"] = self.cipher.decrypt_text(text)
+                item["meta"] = json.loads(self.cipher.decrypt_text(meta))
+            else:
+                item["meta"] = json.loads(meta)
+            decoded.append(item)
+        return decoded
 
     async def record(
         self,
@@ -263,7 +367,6 @@ class SQLDuelLog:
             text=text or "",
             meta=dict(meta),
         )
-
         await self._append_to_sql(entry)
 
     async def _append_to_sql(self, entry: SQLDuelLogEvent) -> None:
@@ -273,6 +376,24 @@ class SQLDuelLog:
 
         # Insert into database
         async with aiosqlite.connect(self.db_file) as db:
+            if self.cipher is None:
+                async with db.execute(
+                    """
+                    SELECT 1 FROM duel_log
+                    WHERE text LIKE 'SI1ENC1:%' OR meta LIKE 'SI1ENC1:%'
+                    LIMIT 1
+                    """
+                ) as cursor:
+                    if await cursor.fetchone():
+                        raise StorageKeyUnavailable(
+                            "duel database content is encrypted; "
+                            "configure SI1_ENCRYPTION_KEY"
+                        )
+            text = entry.text
+            meta = json.dumps(entry.meta, ensure_ascii=False)
+            if self.cipher is not None:
+                text = self.cipher.encrypt_text(text)
+                meta = self.cipher.encrypt_text(meta)
             await db.execute(
                 """
                 INSERT INTO duel_log (ts, turn, round, kind, actor, text, meta)
@@ -284,8 +405,8 @@ class SQLDuelLog:
                     entry.round,
                     entry.kind,
                     entry.actor,
-                    entry.text,
-                    json.dumps(entry.meta, ensure_ascii=False)
+                    text,
+                    meta,
                 )
             )
             await db.commit()
@@ -307,7 +428,7 @@ class SQLDuelLog:
                 (limit,)
             ) as cursor:
                 rows = await cursor.fetchall()
-                return [dict(row) for row in rows]
+                return self._decode_rows(rows)
 
     async def query_by_kind(self, kind: str, limit: int = 100) -> list[dict[str, Any]]:
         """Query duel log entries by kind (e.g., 'gate', 'critique')."""
@@ -325,7 +446,7 @@ class SQLDuelLog:
                 (kind, limit)
             ) as cursor:
                 rows = await cursor.fetchall()
-                return [dict(row) for row in rows]
+                return self._decode_rows(rows)
 
     async def query_by_turn(self, turn: int) -> list[dict[str, Any]]:
         """Query all duel log entries for a specific turn."""
@@ -342,7 +463,7 @@ class SQLDuelLog:
                 (turn,)
             ) as cursor:
                 rows = await cursor.fetchall()
-                return [dict(row) for row in rows]
+                return self._decode_rows(rows)
 
     async def get_turn_summary(self, turn: int) -> dict[str, Any]:
         """Get a summary of events for a specific turn."""

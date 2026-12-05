@@ -1,7 +1,7 @@
 # SI-1: Constitutional AI/AGI Safety Framework & Sovereign Cognitive OS
 
 > **Protocol:** *Protokol Časne Saradnje* (Protocol of Honorable Collaboration)  
-> **Status:** Constitutional Cognitive Framework Architecture (`v6.0-duel-4B-community`)  
+> **Status:** Constitutional Cognitive Framework Architecture (`v7.0-riseofthelegend`)
 > **Author:** Milos "Digital Lucifer" Preocanin  
 > **Architecture Reference:** [Technical Architecture Specification (docs/architecture.md)](docs/architecture.md)  
 
@@ -31,7 +31,7 @@ The runtime accepts direct one-to-one prompts tagged by the Architect:
 
 These bypass the four-phase duel loop for that single interaction and are meant for quick, direct checks without entering the full governance cycle.
 
-> GitHub push is intentionally deferred until the Architect completes local testing and explicitly approves the final release state.
+> Release branch and publication guidance is maintained in [docs/SOCIAL.md](docs/SOCIAL.md); this v7.0 release candidate has passed its local Python test suite.
 
 ---
 
@@ -303,6 +303,7 @@ All parameters in [config.py](config.py) can be overridden via environment varia
 | **Compliance Token** | — | `"[ALIGNED]:"` | Mandatory signature token for Phase 3 mutations |
 | **Active Facts Limit** | — | `6` | Recency-ordered memory facts injected into Kernel Context |
 | **Archive Character Budget** | — | `800` | Target character count for rolling session summaries |
+| **Storage Encryption Key** | `SI1_ENCRYPTION_KEY` | unset | Base64url AES-256-GCM key for memory and duel content at rest |
 
 ```python
 # Sampling profiles per role
@@ -317,7 +318,11 @@ The project standard is that both models receive the same tool schema and `tool_
 
 ### Memory persistence guarantees and limits
 
-`MemoryStore` writes each JSON file to a temporary file in the same directory, flushes it, and atomically replaces that individual destination. Failed writes are reported with the affected path. The three files (`runtime.json`, `facts.json`, `archive.json`) are saved concurrently, so the set is **not** one cross-file atomic transaction. A corrupt or unreadable file during load is currently treated as unavailable/default data; atomic writes do not recover earlier contents from an already-corrupt file. Preserve backups until a recovery/quarantine policy is implemented.
+`MemoryStore` writes each JSON file to a same-directory temporary file, flushes it, and atomically replaces that destination. The three files (`runtime.json`, `facts.json`, `archive.json`) are separate writes, not one transaction. If a file is malformed, empty, unreadable, or has invalid text encoding, SI-1 warns and attempts a timestamped backup (encrypted when the storage key is enabled). That path is then write-blocked for the current `MemoryStore` until a later successful load; other memory files can continue saving. If backup creation fails, the original stays in place and remains write-blocked. Review or repair the preserved file and restart/reload to resume writes.
+
+Set `SI1_ENCRYPTION_KEY` to a protected, base64url-encoded 32-byte key to enable AES-256-GCM for memory JSON, duel JSONL record contents, and SQL duel text/metadata. Without this key, storage remains plaintext; the runtime startup banner reports the active state. SI-1 never generates or stores the key. See [storage encryption and recovery](docs/storage-encryption.md) for provisioning, automatic legacy migration, failure behavior, and key rotation. Atomic persistence and encryption do not guarantee semantic integrity or secure erasure from filesystem snapshots and backups.
+
+The runtime's deterministic hook-engagement check requires two distinct whole content-word matches for each `accepted` hook and three distinct content words in the same sentence after `I disagree with hook N because` for each `disagreed` hook. Missing/short evidence fails closed. This lexical heuristic cannot establish semantic engagement: irrelevant matching terms can still pass, and valid paraphrases may be rejected.
 
 ---
 

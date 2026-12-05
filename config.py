@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 APP_NAME = "SI-1 CONSTITUTIONAL COGNITIVE ARCHITECTURE"
-RUNTIME_VERSION = "v6.0-duel-4B-community"
+RUNTIME_VERSION = "v7.0-riseofthelegend"
 
 # Model identity (informational; actual serving is via two llama-server instances).
 # These names match the exact Unsloth GGUF names used in local serving.
@@ -131,6 +131,8 @@ FACTS_FILE = MEMORY_DIR / "facts.json"
 ARCHIVE_FILE = MEMORY_DIR / "archive.json"
 SYSTEM_PROMPT_FILE = SI1_ROOT / "core" / "system.md"
 OBI_SYSTEM_PROMPT_FILE = SI1_ROOT / "core" / "observer_system.md"
+# Optional base64url-encoded AES-256 key; never persist this value in the repo.
+STORAGE_ENCRYPTION_KEY = os.environ.get("SI1_ENCRYPTION_KEY")
 
 LOG_DIR = SI1_ROOT / "logs"
 RUN_LOG_FILE = LOG_DIR / "runlog.jsonl"

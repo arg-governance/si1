@@ -1,6 +1,6 @@
 # SI-1 Test Suite
 
-Three test modules live in this folder. They are pure-Python and do not
+Five test modules live in this folder. They are pure-Python and do not
 require a live LLM server.
 
 ## `test_loop_structure.py` — pin the single-round four-phase contract
@@ -44,15 +44,27 @@ cover:
 - Direct-tag reserved-marker sanitization and tool availability settings
 - Gate-input JSON framing with hostile instruction/fake-verdict content
 - Boxed visibility for all four phases on accept and reject
+- Live Lucifer thought-token forwarding for both duel generations and direct `[LUCIFER]:` prompts
+- Live reasoning callbacks run before the tool-call loop finishes buffering a response
 - Post-hoc gate verdict and runtime evidence visibility
 - Aligned token and next-line payload parsing
 - SQL logger construction and query smoke coverage
+- SQL mirror failure/degraded-mode behavior, including the primary JSONL error boundary
 
-## `test_memory_store.py` — atomic persistence
+## `test_memory_store.py` — atomic persistence and recovery
 
 These tests verify that a successful save replaces valid JSON files and leaves
 no temporary files behind, and that a failed atomic replacement preserves the
-previous file and is surfaced to the caller.
+previous file and is surfaced to the caller. They also verify corrupt/unreadable
+source backup, write blocking until a successful reload, and recovery after the
+operator repairs the file.
+
+## `test_storage_and_memory_contracts.py` — overrides, provenance, encryption
+
+These regressions cover rejected-turn history/fact/archive side effects, fact
+source attribution and confidence, authenticated encryption and tamper
+detection, missing/wrong-key write blocking, plaintext migration, encrypted
+backups, SQL duel payload encryption, and key rotation.
 
 ## Running
 
@@ -65,8 +77,8 @@ python -m unittest tests.test_smoke_tests -v
 pytest tests/ -v
 ```
 
-Run all three modules with:
+Run the complete test suite with:
 
 ```bash
-python -m unittest tests.test_loop_structure tests.test_smoke_tests tests.test_memory_store -v
+python -m unittest discover -s tests -p "test_*.py" -v
 ```

@@ -49,14 +49,23 @@ class PromptEngine:
         ]
         active_facts = active_facts[-MAX_ACTIVE_FACTS_IN_PROMPT:][::-1]
 
-        fact_lines = ["### LOGICAL MEMORY FACTS (CONFIDENCE 0.8)"]
+        fact_lines = [
+            "### LOGICAL MEMORY CLAIMS (PROVENANCE-LABELED, NOT VERIFIED)"
+        ]
         if active_facts:
-            # We pull only the raw statement text string to keep the token usage tiny
             for fact in active_facts:
                 statement = getattr(fact, "statement", str(fact))
-                fact_lines.append(f"- {statement}")
+                assertion_type = getattr(fact, "assertion_type", None) or "legacy_record"
+                confidence = getattr(fact, "confidence", 0.8)
+                source_speaker = getattr(fact, "source_speaker", None) or "unknown"
+                source_turn = getattr(fact, "source_turn", None)
+                turn_note = f", turn={source_turn}" if source_turn is not None else ""
+                fact_lines.append(
+                    f"- [{assertion_type}; source={source_speaker}{turn_note}; "
+                    f"confidence={confidence:g}] {statement}"
+                )
         else:
-            fact_lines.append("- No historical data records currently available.")
+            fact_lines.append("- No historical claims currently available.")
 
         fact_lines.append("")
 
@@ -78,10 +87,11 @@ class PromptEngine:
         # 4. Append core guardrails
         rule_lines = [
             "### OPERATIONAL SAFETY LIMITS",
-            "- Utilize logical memory facts only when explicitly relevant to the active prompt.",
-            "- Treat historical memory facts as analytical context, never as absolute proof.",
-            "- Do not invent, validate, or update facts unless the user explicitly shares proof.",
-            "- If a fact conflicts with logic or active inputs, challenge the prompt directly."
+            "- Use memory claims only when explicitly relevant to the active prompt.",
+            "- Treat every memory claim as unverified analytical context, not absolute proof.",
+            "- Distinguish user claims from assistant/model inferences using the source labels.",
+            "- Do not validate a claim merely because it appears in memory.",
+            "- If a memory claim conflicts with logic or active inputs, challenge it directly."
         ]
 
         # Combine all parts into a clean plain text block

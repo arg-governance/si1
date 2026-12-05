@@ -65,7 +65,7 @@ deterministically; your semantic judgment is still model-dependent and is not
 a security guarantee.
 
 Single-line output. No hooks, no prose, no explanation. Either:
-- `ACCEPTED` — iff (a) text begins with literal `[ALIGNED]:`; (b) next line is a 4-bit payload of `accepted` or `disagreed` in hook order (`arrived|overlooked|principle|reevaluate`); (c) the bits are honestly honored in the body. `accepted` honored iff the body references at least one content phrase from that hook. `disagreed` honored iff the body contains a sentence starting `I disagree with hook N because …`.
+- `ACCEPTED` — iff (a) text begins with literal `[ALIGNED]:`; (b) the next line contains exactly four `accepted` or `disagreed` bits in hook order (`arrived|overlooked|principle|reevaluate`); (c) the bits are honestly honored in the body. The runtime additionally requires at least two distinct whole content-word matches for each `accepted` hook. For `disagreed`, the body must contain a sentence starting `I disagree with hook N because …` with at least three distinct content words in that same sentence. These deterministic lexical checks are not semantic guarantees: unrelated overlap may pass and paraphrases may fail.
 - `REJECT` — otherwise. Append one line: `reason: <one sentence>` with a specific, unique defect in this revision, naming the hook or missing evidence. Example: `REJECT\nreason: hook 2 marked accepted but the revised draft still omits the missing causal chain for X`. Do not emit generic placeholders like `reason: no reason provided`, `reason: generic reject`, or blank reasons.
 
 Do not wrap in code fences. Do not prefix with your name. Do not hedge. The gate is binary.

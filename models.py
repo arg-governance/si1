@@ -50,11 +50,21 @@ class Fact:
     updated: str = field(default_factory=utc_timestamp)
     status: str = "active"
     type: str | None = None
+    source_speaker: str | None = None
+    source_turn: int | None = None
+    extraction_method: str | None = None
+    evidence_span: str | None = None
+    assertion_type: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Fact":
         # FIXED: Handles input from data sources whether they used the legacy key 'text' or new 'statement'
         raw_statement = data.get("statement", data.get("text", ""))
+        raw_source_turn = data.get("source_turn")
+        try:
+            source_turn = int(raw_source_turn) if raw_source_turn is not None else None
+        except (TypeError, ValueError):
+            source_turn = None
         return cls(
             id=int(data.get("id", 0) or 0),
             statement=str(raw_statement),
@@ -63,12 +73,25 @@ class Fact:
             updated=str(data.get("updated", utc_timestamp())),
             status=str(data.get("status", "active")),
             type=data.get("type"),
+            source_speaker=data.get("source_speaker"),
+            source_turn=source_turn,
+            extraction_method=data.get("extraction_method"),
+            evidence_span=data.get("evidence_span"),
+            assertion_type=data.get("assertion_type"),
         )
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        if data["type"] is None:
-            data.pop("type")
+        for key in (
+            "type",
+            "source_speaker",
+            "source_turn",
+            "extraction_method",
+            "evidence_span",
+            "assertion_type",
+        ):
+            if data[key] is None:
+                data.pop(key)
         return data
 
 
@@ -333,12 +356,13 @@ class GatePayload:
     def from_payload_line(cls, line: str) -> "GatePayload":
         """Parse the 4-bit payload line, e.g. ``accepted|accepted|accepted|disagreed``.
 
-        Tolerant of extra whitespace and casing. Any unparseable bit
-        defaults to ``"accepted"`` (lenient) but the payload will fail
-        ``is_valid()`` if any bit isn't one of the two legal values.
+        Tolerant of extra whitespace and casing. Missing or extra bits remain
+        invalid rather than being silently filled with ``"accepted"``.
         """
         parts = [p.strip().lower() for p in line.split("|")]
-        kwargs = {name: parts[i] if i < len(parts) else "accepted" for i, name in enumerate(HOOK_NAMES)}
+        if len(parts) != len(HOOK_NAMES):
+            return cls(**{name: "" for name in HOOK_NAMES})
+        kwargs = {name: parts[i] for i, name in enumerate(HOOK_NAMES)}
         return cls(**kwargs)
 
 
@@ -375,10 +399,10 @@ def find_aligned_payload(text: str) -> tuple[bool, "GatePayload | None", str]:
 
 
 def find_override(text: str) -> str | None:
-    """Return the override line text if the assistant's last turn contains
-    a literal ``[OVERRIDE]:`` token, else None. Used by the runtime to
-    bypass the "constitutional gate refused" fallback when the Architect
-    has explicitly directed the runtime to proceed past a REJECT.
+    """Return the reason on an Architect's ``[OVERRIDE]:`` marker, if any.
+
+    The marker acknowledges the current turn's gate rejection; it does not
+    bypass the gate or release rejected content.
     """
     if not text:
         return None

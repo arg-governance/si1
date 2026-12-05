@@ -1,5 +1,50 @@
 ﻿# SI-1 Changelog
 
+## [v7.0-riseofthelegend] — Best-effort SQLite audit mirrors
+
+### Changed
+- JSONL remains the authoritative audit stream; SQLite is a best-effort query mirror. The first SQLite write failure emits a visible warning and disables that mirror until restart, without failing the turn or interrupting later JSONL writes.
+- Primary JSONL write failures and direct SQL sink failures continue to surface. The runtime does not queue or replay missed SQLite rows, so mirror databases may require operator reconciliation.
+
+### Tests
+- Added regression coverage for execution and duel mirror failures, one-warning disable behavior, continued JSONL writes, and propagation of primary JSONL errors.
+
+---
+
+## [v7.0-riseofthelegend] — Rejection semantics, fact provenance, and encrypted storage
+
+### Changed
+- `[OVERRIDE]: <reason>` is explicitly acknowledgment-only for the current gate-rejected turn; it never bypasses the gate or releases rejected material. Rejected turns remain in bounded history/runtime state but do not update facts or archives.
+- Stored facts now preserve source speaker, source turn when known, extraction method, evidence span, assertion type, and confidence. User claims and assistant/model inferences are distinguished and are labeled unverified in prompt context.
+
+### Added
+- Optional AES-256-GCM storage encryption for memory JSON, duel JSONL record contents, and SQL duel text/metadata, enabled by a provisioned `SI1_ENCRYPTION_KEY`.
+- Fail-closed handling for encrypted data opened without the correct key, automatic plaintext migration with encrypted recovery copies, and the offline `python -m storage_rotation` key-rotation tool.
+- Storage/key-provisioning and recovery guidance in `docs/storage-encryption.md`.
+
+### Verification
+- Focused regressions cover override side effects, regex/enrichment provenance, encryption authentication, wrong/missing keys, migration, atomic writes, SQL payloads, and key rotation. Full suite: 69 tests pass.
+- Encryption is not active until the Architect provisions `SI1_ENCRYPTION_KEY`; the startup banner reports its state.
+
+---
+
+## [v7.0-riseofthelegend] — Memory recovery and gate evidence hardening
+
+### Fixed
+- Lucifer Chaos/Refine duel phases and direct `[LUCIFER]:` prompts now forward reasoning-channel and inline thought tokens to the live `Speak` thought stream before the tool-call loop's response buffer completes. Thought blocks open lazily, close at each phase boundary, and remain available in duellog audit data.
+- Memory files that fail parsing, decoding, or reading are backed up when possible and write-blocked for that `MemoryStore` instance. Healthy memory files can continue saving; a repaired file becomes writable after a successful reload. If backup creation fails, the original is preserved and still write-blocked.
+- Gate payloads now require exactly four bits. Accepted-hook evidence uses distinct whole content words; disagreement evidence requires at least three distinct content words within the required sentence. Empty, short, and paraphrase-only evidence fails closed.
+
+### Tests
+- Added a single-pass duel regression that requires both Lucifer astream calls to use the live-token callback.
+- Added a streaming regression proving the live reasoning callback runs while the HTTP response is still open, before buffered results are yielded.
+- Added corrupt-file preservation, unreadable-source backup failure, blocked-save, and repaired-file recovery tests.
+- Added payload-length, unrelated/single-word overlap, empty/short critique, paraphrase-only, and sentence-local disagreement tests.
+- Full suite: `python -m unittest discover -s tests -p "test_*.py" -q` → 55 passed.
+- The gate verifier remains a lexical heuristic, not semantic proof.
+
+---
+
 ## [Unreleased] — Fix duplicate JSONL dual-log writes
 
 ### Fixed
@@ -24,7 +69,7 @@
 ### Verification
 - Added `tests/test_rubyonrials_backend.py` for health, request validation, prompt forwarding, phase trace output, and request-state restoration.
 - `python -m unittest discover -s tests -p "test_*.py" -q` passes in the configured Python environment.
-- Rails boot was not executable in this workspace because Ruby and Bundler are not installed; see `rubyonrials/README.md` for launch steps.
+- Rails 7.0.10 boot, route loading, and basic HTTP responses were verified on Windows with Ruby 3.3.12. antiX 26 setup is documented but was not run in this workspace.
 
 ---
 
