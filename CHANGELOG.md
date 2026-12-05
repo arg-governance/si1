@@ -1,5 +1,15 @@
 ﻿# SI-1 Changelog
 
+## [v7.0-riseofthelegend] — Rails dependency security update
+
+### Fixed
+- Updated the Rails chat app to Rails 8.0.5.2, Puma 7.2.4, and SQLite 2.10.2. Refreshed vulnerable transitive dependencies including Rack, Addressable, Loofah, Nokogiri, Rails HTML Sanitizer, websocket-driver, and websocket-extensions to patched releases.
+- Updated the Rails app setup and verification notes for Rails 8 in `rubyonrials/README.md`.
+
+### Verification
+- `bundle check`, Rails boot, route loading, application eager loading, and a mocked root-page request (HTTP 200) pass on Windows with Ruby 3.3.12.
+- This app has no Rails `Rakefile` test suite. GitHub Dependabot alerts require the updated lockfile to reach the default branch before their status can refresh.
+
 ## [v7.0-riseofthelegend] — Best-effort SQLite audit mirrors
 
 ### Changed

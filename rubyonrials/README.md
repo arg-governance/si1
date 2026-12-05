@@ -4,7 +4,7 @@ Rails serves the browser UI and proxies chat requests to the Python SI-1 service
 
 ## Prerequisites
 
-- Ruby and Bundler compatible with Rails 7.0, installed on `PATH`
+- Ruby 3.2+ and Bundler compatible with Rails 8.0, installed on `PATH`
 - Python 3.10+ and the project dependencies from the repository root
 - Lucifer and Obi `llama-server` processes reachable at the configured SI-1 URLs
 
@@ -44,7 +44,7 @@ sudo apt install -y ruby-full ruby-dev bundler build-essential pkg-config \
 	python3 python3-venv python3-pip
 ```
 
-Check that Ruby is new enough for Rails 7 and that Bundler is available:
+Check that Ruby is new enough for Rails 8 and that Bundler is available:
 
 ```bash
 ruby --version
@@ -127,7 +127,8 @@ bundle exec rails server -b 127.0.0.1 -p 3000
 
 Open `http://127.0.0.1:3000`. To use another Python API address, set `SI1_PYTHON_BACKEND_URL` before starting Rails. Model execution can take several minutes; the proxy read timeout is 3600 seconds.
 
-Rails 7.0.10 boot, route loading, and basic HTTP responses were verified on
-Windows with Ruby 3.3.12. antiX 26 setup is documented here but has not been run
-on antiX in this workspace. A live duel still requires working Lucifer and Obi
-model servers.
+Rails 8.0.5.2 boot, route loading, and application eager loading were verified
+on Windows with Ruby 3.3.12. This app does not currently have a Rails
+`Rakefile`-based test suite. antiX 26 setup is documented here but has not been
+run on antiX in this workspace. A live duel still requires working Lucifer and
+Obi model servers.
